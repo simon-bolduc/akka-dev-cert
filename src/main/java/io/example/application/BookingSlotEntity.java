@@ -1,0 +1,134 @@
+package io.example.application;
+
+import akka.Done;
+import akka.javasdk.annotations.ComponentId;
+import akka.javasdk.eventsourcedentity.EventSourcedEntity;
+import akka.javasdk.eventsourcedentity.EventSourcedEntityContext;
+import io.example.domain.BookingEvent;
+import io.example.domain.Participant;
+import io.example.domain.Timeslot;
+
+import java.util.HashSet;
+import java.util.List;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+@ComponentId("booking-slot")
+public class BookingSlotEntity extends EventSourcedEntity<Timeslot, BookingEvent> {
+
+    private final String entityId;
+    private static final Logger logger = LoggerFactory.getLogger(BookingSlotEntity.class);
+
+    public BookingSlotEntity(EventSourcedEntityContext context) {
+        this.entityId = context.entityId();
+    }
+
+    public Effect<Done> markSlotAvailable(Command.MarkSlotAvailable cmd) {
+        if(currentState().available().contains(cmd.participant())) {
+            logger.error("Participant {} already marked as available for this slot {}", cmd.participant().id(), this.entityId);
+            return effects().error("Participant already marked available");
+        }
+        if(currentState().bookings().stream().anyMatch(b -> b.participant().equals(cmd.participant()))) {
+            logger.error("Participant {} already booked for this slot {}", cmd.participant().id(), this.entityId);
+            return effects().error("Participant already booked");
+        }
+
+        BookingEvent.ParticipantMarkedAvailable event =
+                new BookingEvent.ParticipantMarkedAvailable(entityId, cmd.participant().id(), cmd.participant().participantType());
+
+        return effects()
+                .persist(event)
+                .thenReply(newState -> Done.getInstance());
+    }
+
+    public Effect<Done> unmarkSlotAvailable(Command.UnmarkSlotAvailable cmd) {
+        if(!currentState().available().contains(cmd.participant())) {
+            logger.error("Participant {} already marked as unavailable for this slot {}", cmd.participant().id(), this.entityId);
+            return effects().error("Participant already unavailable");
+        }
+
+        BookingEvent.ParticipantUnmarkedAvailable event =
+                new BookingEvent.ParticipantUnmarkedAvailable(entityId, cmd.participant().id(), cmd.participant().participantType());
+
+        return effects()
+                .persist(event)
+                .thenReply(newState -> Done.getInstance());
+    }
+
+    public Effect<Done> bookSlot(Command.BookReservation cmd) {
+        if(!currentState().isBookable(cmd.studentId(), cmd.aircraftId(), cmd.instructorId())) {
+            logger.error(
+                "Requires an available participant of each type, cannot find matching availability for student {}, instructor {} and aircraft {}",
+                cmd.studentId(), cmd.aircraftId(), cmd.instructorId()
+            );
+            return effects().error("Can't book a reservation due to missing availability");
+        }
+        if(currentState().bookings().stream().anyMatch(b -> b.bookingId().equals(cmd.bookingId()))) {
+            logger.error("Booking {} already exists for this slot {}", cmd.bookingId(), this.entityId);
+            return effects().error("Booking already exists");
+        }
+
+        BookingEvent.ParticipantBooked studentEvent =
+                new BookingEvent.ParticipantBooked(entityId, cmd.studentId(), Participant.ParticipantType.STUDENT, cmd.bookingId());
+        BookingEvent.ParticipantBooked instructorEvent =
+                new BookingEvent.ParticipantBooked(entityId, cmd.instructorId(), Participant.ParticipantType.INSTRUCTOR, cmd.bookingId());
+        BookingEvent.ParticipantBooked aircraftEvent =
+                new BookingEvent.ParticipantBooked(entityId, cmd.aircraftId(), Participant.ParticipantType.AIRCRAFT, cmd.bookingId());
+
+        return effects()
+                .persist(studentEvent, instructorEvent, aircraftEvent)
+                .thenReply(newState -> Done.getInstance());
+    }
+
+    public Effect<Done> cancelBooking(String bookingId) {
+        if(currentState().bookings().stream().noneMatch(b -> b.bookingId().equals(bookingId))) {
+            logger.error("Booking {} doesn't exist for this slot {}", bookingId, this.entityId);
+            return effects().error("Booking doesn't exists");
+        }
+
+        List<Timeslot.Booking> existingBookings = currentState().findBooking(bookingId);
+
+        List<BookingEvent.ParticipantCanceled> cancelationEvents = existingBookings
+                .stream()
+                .map(booking -> new BookingEvent.ParticipantCanceled(entityId, booking.participant().id(), booking.participant().participantType(), bookingId)).toList();
+
+        return effects()
+                .persistAll(cancelationEvents)
+                .thenReply(newState -> Done.getInstance());
+    }
+
+    public ReadOnlyEffect<Timeslot> getSlot() {
+        return effects().reply(currentState());
+    }
+
+    @Override
+    public Timeslot emptyState() {
+        return new Timeslot(
+                // NOTE: these are just estimates for capacity based on it being a sample
+                HashSet.newHashSet(10), HashSet.newHashSet(10));
+    }
+
+    @Override
+    public Timeslot applyEvent(BookingEvent event) {
+        return switch(event) {
+            case BookingEvent.ParticipantMarkedAvailable markedAvailable -> currentState().reserve(markedAvailable);
+            case BookingEvent.ParticipantUnmarkedAvailable unmarkedAvailable -> currentState().unreserve(unmarkedAvailable);
+            case BookingEvent.ParticipantBooked booked -> currentState().book(booked);
+            case BookingEvent.ParticipantCanceled canceled -> currentState().cancelBooking(canceled.bookingId());
+        };
+    }
+
+    public sealed interface Command {
+        record MarkSlotAvailable(Participant participant) implements Command {
+        }
+
+        record UnmarkSlotAvailable(Participant participant) implements Command {
+        }
+
+        record BookReservation(
+                String studentId, String aircraftId, String instructorId, String bookingId)
+                implements Command {
+        }
+    }
+}
